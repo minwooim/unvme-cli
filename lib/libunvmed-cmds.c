@@ -331,7 +331,7 @@ static void __unvmed_cmd_free(struct unvme_cmd *cmd)
 	 * deadline) is observed.
 	 */
 	pthread_spin_lock(&usq->conflict_lock);
-	watched = usq->conflicts[cid].watching;
+	watched = usq->conflicts[cid].nr_watching > 0;
 	if (!watched)
 		unvmed_cid_free(usq, cid);
 	pthread_spin_unlock(&usq->conflict_lock);
@@ -339,7 +339,7 @@ static void __unvmed_cmd_free(struct unvme_cmd *cmd)
 
 void unvmed_conflict_watch_end(struct unvme_sq *usq, uint16_t cid)
 {
-	usq->conflicts[cid].watching = false;
+	usq->conflicts[cid].nr_watching = 0;
 	unvmed_cid_free(usq, cid);
 }
 

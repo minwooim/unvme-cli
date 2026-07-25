@@ -283,9 +283,9 @@ struct unvme_cmd *unvmed_get_cmd_from_cqe(struct unvme *u,
 void unvmed_vcq_pool_init(void);
 
 /*
- * Clears the conflict-watch flag for @cid and returns it to the tracked cid
- * pool.  Called once the watched cid's extra completion has been observed
- * (or its deadline has passed).
+ * Zeroes the conflict-watch counter for @cid and returns it to the tracked
+ * cid pool.  Called once all of the watched cid's outstanding extra
+ * completions have been observed (or its deadline has passed).
  */
 void unvmed_conflict_watch_end(struct unvme_sq *usq, uint16_t cid);
 

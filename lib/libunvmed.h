@@ -258,20 +258,26 @@ struct name {			\
 #define CMD_COUNT_RANGE	255
 
 /*
+ * Max number of concurrently outstanding unvmed_cmd_conflict_inject() calls
+ * per cid.  Bounds how much of the shared extra-completion ring one hot cid
+ * can hog.
+ */
+#define UNVME_CONFLICT_MAX_PER_CID	4
+
+/* Capacity of the per-sq shared extra-completion ring (see struct unvme_sq). */
+#define UNVME_CONFLICT_RING_CAP	64
+
+/*
  * struct unvme_conflict - Per-cid cid-conflict test watch state
- * @watching: a raw duplicate SQE was injected for this cid and its extra
- *	      completion hasn't been observed (or timed out) yet
- * @has_cqe: the extra completion has been captured and is waiting for
- *	     unvmed_cq_reap_raw() to pick it up
- * @deadline: watch expires at this CLOCK_MONOTONIC time if no extra
- *	      completion ever shows up (device silently dropped the duplicate)
- * @cqe: the captured extra completion, valid when @has_cqe
+ * @nr_watching: number of raw duplicate SQEs injected for this cid whose
+ *		 extra completion hasn't been observed (or timed out) yet
+ * @deadline: watch expires at this CLOCK_MONOTONIC time if no further extra
+ *	      completion shows up (device silently dropped a duplicate);
+ *	      refreshed on every unvmed_cmd_conflict_inject() for this cid
  */
 struct unvme_conflict {
-	bool watching;
-	bool has_cqe;
+	int nr_watching;
 	struct timespec deadline;
-	struct nvme_cqe cqe;
 };
 
 /*
@@ -288,7 +294,14 @@ struct unvme_conflict {
  * @refcnt: reference count
  * @conflicts: per-cid cid-conflict watch state array, sized like @cids
  *	       (see unvmed_cmd_conflict_inject() / unvmed_cq_reap_raw())
- * @conflict_lock: spinlock protecting @conflicts
+ * @conflict_lock: spinlock protecting @conflicts and the @extra_cqes ring
+ * @extra_cqes: shared ring of extra completions captured across all watched
+ *		cids, drained by unvmed_cq_reap_raw()
+ * @extra_cap: capacity (number of entries) of @extra_cqes
+ * @extra_head: consumer index into @extra_cqes
+ * @extra_tail: producer index into @extra_cqes
+ * @extra_count: number of valid entries currently queued in @extra_cqes
+ * @extra_dropped: number of extra cqes dropped because @extra_cqes was full
  */
 #define unvme_declare_sq(name)	\
 struct name {			\
@@ -312,6 +325,12 @@ struct name {			\
 				\
 	struct unvme_conflict *conflicts;	\
 	pthread_spinlock_t conflict_lock;	\
+	struct nvme_cqe *extra_cqes;	\
+	uint32_t extra_cap;		\
+	uint32_t extra_head;		\
+	uint32_t extra_tail;		\
+	uint32_t extra_count;		\
+	uint32_t extra_dropped;		\
 }
 
 /*
@@ -1883,17 +1902,22 @@ uint16_t unvmed_cmd_post(struct unvme_cmd *cmd, union nvme_cmd *sqe,
  * a concurrently running fio job), the two now genuinely race on the wire;
  * if @cid is idle, whichever tracked command claims it next races with this
  * one instead. Either way, the tracked side is unaffected -- whichever cqe
- * the controller answers first completes it normally, and libunvmed holds
- * @cid back from unvmed_alloc_cmd*() until the (at most one) extra
- * completion this causes is observed via unvmed_cq_reap_raw(), or until the
- * controller timeout elapses with none showing up. Both are handled
- * automatically, no separate "clear" call needed.
+ * the controller answers first completes it normally.
+ *
+ * Can be called more than once for the same @cid (up to
+ * UNVME_CONFLICT_MAX_PER_CID outstanding at a time) to have several raw
+ * duplicates racing the same cid at once. libunvmed holds @cid back from
+ * unvmed_alloc_cmd*() until every extra completion this causes has been
+ * observed via unvmed_cq_reap_raw(), or until the controller timeout
+ * elapses with some still missing. Both are handled automatically, no
+ * separate "clear" call needed.
  *
  * This API is not thread-safe.  Caller should acquire a lock by calling
  * unvmed_sq_enter() for the corresponding submission queue.
  *
  * Return: ``0`` on success, otherwise ``-1`` with ``errno`` set to
- *	   ``EBUSY`` if @cid already has a conflict test outstanding.
+ *	   ``EBUSY`` if @cid already has UNVME_CONFLICT_MAX_PER_CID
+ *	   duplicates outstanding.
  */
 int unvmed_cmd_conflict_inject(struct unvme_sq *usq, uint16_t cid,
 				union nvme_cmd *sqe);
@@ -1994,11 +2018,13 @@ int unvmed_cq_run_n(struct unvme *u, struct unvme_sq *usq, struct unvme_cq *ucq,
  * @cqes: output completion queue entry list array
  * @max: capacity of @cqes
  *
- * Pops up to @max extra CQEs captured for cids injected via
- * unvmed_cmd_conflict_inject(). Also opportunistically clears any watch
- * whose deadline has passed with no extra completion observed (device
- * silently dropped the duplicate), freeing its cid back for tracked use.
- * Call this periodically (it's the only cleanup conflict-inject needs).
+ * Pops up to @max extra CQEs captured across all cids injected via
+ * unvmed_cmd_conflict_inject(), in the order they were observed (cid-mixed
+ * if multiple cids are being watched at once). Also opportunistically
+ * clears any watch whose deadline has passed with outstanding duplicates
+ * still unaccounted for (device silently dropped one or more of them),
+ * freeing its cid back for tracked use. Call this periodically (it's the
+ * only cleanup conflict-inject needs).
  *
  * This API is thread-safe.
  *

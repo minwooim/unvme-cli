@@ -1842,18 +1842,31 @@ static void unvmed_cid_free(struct unvme_sq *usq)
 static bool unvmed_conflict_divert(struct unvme_sq *usq, struct nvme_cqe *cqe)
 {
 	struct unvme_conflict *w = &usq->conflicts[cqe->cid];
-	bool watched;
+	bool watched, dropped = false;
 
 	pthread_spin_lock(&usq->conflict_lock);
-	watched = w->watching;
+	watched = w->nr_watching > 0;
 	if (watched) {
-		w->cqe = *cqe;
-		w->has_cqe = true;
+		w->nr_watching--;
+
+		if (usq->extra_count == usq->extra_cap) {
+			usq->extra_dropped++;
+			dropped = true;
+		} else {
+			usq->extra_cqes[usq->extra_tail] = *cqe;
+			usq->extra_tail = (usq->extra_tail + 1) % usq->extra_cap;
+			usq->extra_count++;
+		}
+
+		/* last outstanding duplicate for this cid accounted for */
+		if (!w->nr_watching)
+			unvmed_conflict_watch_end(usq, cqe->cid);
 	}
 	pthread_spin_unlock(&usq->conflict_lock);
 
-	if (watched)
-		unvmed_conflict_watch_end(usq, cqe->cid);
+	if (dropped)
+		unvmed_log_err("%s: extra cqe ring full, dropping cqe (sqid=%d, cid=%d)",
+				unvmed_bdf(usq->ucq->u), unvmed_sq_id(usq), cqe->cid);
 
 	return watched;
 }
@@ -2106,6 +2119,16 @@ static struct unvme_sq *unvmed_init_usq(struct unvme *u, uint32_t qid,
 			free(usq);
 			return NULL;
 		}
+
+		usq->extra_cap = UNVME_CONFLICT_RING_CAP;
+		usq->extra_cqes = calloc(usq->extra_cap, sizeof(struct nvme_cqe));
+		if (!usq->extra_cqes) {
+			free(usq->conflicts);
+			unvmed_cid_free(usq);
+			free(usq->cmds);
+			free(usq);
+			return NULL;
+		}
 		pthread_spin_init(&usq->conflict_lock, 0);
 
 		/*
@@ -2114,6 +2137,7 @@ static struct unvme_sq *unvmed_init_usq(struct unvme *u, uint32_t qid,
 		 * terminating the pending timer.
 		 */
 		if (unvmed_timer_init(&usq->timer, usq)) {
+			free(usq->extra_cqes);
 			free(usq->conflicts);
 			unvmed_cid_free(usq);
 			free(usq->cmds);
@@ -2178,6 +2202,7 @@ static void __unvmed_free_usq(struct unvme *u, struct unvme_sq *usq)
 	unvmed_cid_free(usq);
 
 	pthread_spin_destroy(&usq->conflict_lock);
+	free(usq->extra_cqes);
 	free(usq->conflicts);
 
 	free(usq->cmds);
@@ -3941,13 +3966,12 @@ int unvmed_cmd_conflict_inject(struct unvme_sq *usq, uint16_t cid,
 	 * walks straight into the trap.
 	 */
 	pthread_spin_lock(&usq->conflict_lock);
-	if (w->watching) {
+	if (w->nr_watching >= UNVME_CONFLICT_MAX_PER_CID) {
 		pthread_spin_unlock(&usq->conflict_lock);
 		errno = EBUSY;
 		return -1;
 	}
-	w->watching = true;
-	w->has_cqe = false;
+	w->nr_watching++;
 	clock_gettime(CLOCK_MONOTONIC, &w->deadline);
 	w->deadline.tv_sec += u->timeout ? u->timeout : 5;
 	pthread_spin_unlock(&usq->conflict_lock);
@@ -4155,11 +4179,10 @@ int unvmed_cq_reap_raw(struct unvme_sq *usq, struct nvme_cqe *cqes, int max)
 	int n = 0;
 
 	pthread_spin_lock(&usq->conflict_lock);
-	for (int cid = 0; cid < usq->qsize - 1 && n < max; cid++) {
-		if (usq->conflicts[cid].has_cqe) {
-			cqes[n++] = usq->conflicts[cid].cqe;
-			usq->conflicts[cid].has_cqe = false;
-		}
+	while (n < max && usq->extra_count) {
+		cqes[n++] = usq->extra_cqes[usq->extra_head];
+		usq->extra_head = (usq->extra_head + 1) % usq->extra_cap;
+		usq->extra_count--;
 	}
 	pthread_spin_unlock(&usq->conflict_lock);
 
@@ -4171,17 +4194,20 @@ int unvmed_cq_reap_raw(struct unvme_sq *usq, struct nvme_cqe *cqes, int max)
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	for (int cid = 0; cid < usq->qsize - 1; cid++) {
 		bool expired;
+		int missing = 0;
 
 		pthread_spin_lock(&usq->conflict_lock);
-		expired = usq->conflicts[cid].watching &&
+		expired = usq->conflicts[cid].nr_watching > 0 &&
 			unvmed_timer_after(&now, &usq->conflicts[cid].deadline);
-		pthread_spin_unlock(&usq->conflict_lock);
-
 		if (expired) {
-			unvmed_log_err("%s: conflict watch on cid=%d expired, no extra cqe observed",
-					unvmed_bdf(usq->ucq->u), cid);
+			missing = usq->conflicts[cid].nr_watching;
 			unvmed_conflict_watch_end(usq, cid);
 		}
+		pthread_spin_unlock(&usq->conflict_lock);
+
+		if (expired)
+			unvmed_log_err("%s: conflict watch on cid=%d expired, %d extra cqe(s) never observed",
+					unvmed_bdf(usq->ucq->u), cid, missing);
 	}
 
 	return n;
