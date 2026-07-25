@@ -1830,6 +1830,34 @@ static void unvmed_cid_free(struct unvme_sq *usq)
 	free(bitmap->bits);
 }
 
+/*
+ * Called once a cqe's cid failed to resolve to a live tracked command. If
+ * @cid is under conflict-test watch (see unvmed_cmd_conflict_inject()),
+ * this is the expected extra completion -- stash it for
+ * unvmed_cq_reap_raw() and release the cid back to the pool. Otherwise it's
+ * a genuine unexpected cqe and the caller should log it as such.
+ *
+ * Return: true if @cqe was diverted (watched cid), false otherwise.
+ */
+static bool unvmed_conflict_divert(struct unvme_sq *usq, struct nvme_cqe *cqe)
+{
+	struct unvme_conflict *w = &usq->conflicts[cqe->cid];
+	bool watched;
+
+	pthread_spin_lock(&usq->conflict_lock);
+	watched = w->watching;
+	if (watched) {
+		w->cqe = *cqe;
+		w->has_cqe = true;
+	}
+	pthread_spin_unlock(&usq->conflict_lock);
+
+	if (watched)
+		unvmed_conflict_watch_end(usq, cqe->cid);
+
+	return watched;
+}
+
 static int unvmed_timer_update(struct unvme_sq *usq, int sec)
 {
 	struct unvme_timer *timer = &usq->timer;
@@ -2071,12 +2099,22 @@ static struct unvme_sq *unvmed_init_usq(struct unvme *u, uint32_t qid,
 			return NULL;
 		}
 
+		usq->conflicts = calloc(qsize - 1, sizeof(struct unvme_conflict));
+		if (!usq->conflicts) {
+			unvmed_cid_free(usq);
+			free(usq->cmds);
+			free(usq);
+			return NULL;
+		}
+		pthread_spin_init(&usq->conflict_lock, 0);
+
 		/*
 		 * @usq instance is safe to be passed to the timeout hander in
 		 * the future since @usq instance will never be freed without
 		 * terminating the pending timer.
 		 */
 		if (unvmed_timer_init(&usq->timer, usq)) {
+			free(usq->conflicts);
 			unvmed_cid_free(usq);
 			free(usq->cmds);
 			free(usq);
@@ -2138,6 +2176,9 @@ static void __unvmed_free_usq(struct unvme *u, struct unvme_sq *usq)
 
 	unvmed_timer_free(&usq->timer);
 	unvmed_cid_free(usq);
+
+	pthread_spin_destroy(&usq->conflict_lock);
+	free(usq->conflicts);
 
 	free(usq->cmds);
 	free(usq);
@@ -2684,8 +2725,9 @@ static inline void unvmed_cancel_sq(struct unvme *u, struct unvme_sq *usq)
 		if ((le16_to_cpu(cqe->sfp) & 0x1) != phase) {
 			cmd = unvmed_get_cmd_on_reaper(u, cqe);
 			if (!cmd) {
-				unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d)",
-						unvmed_bdf(u), le16_to_cpu(cqe->sqid), cqe->cid);
+				if (errno != EAGAIN)
+					unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d)",
+							unvmed_bdf(u), le16_to_cpu(cqe->sqid), cqe->cid);
 				goto update;
 			}
 
@@ -3006,10 +3048,11 @@ static void __unvmed_reap_cqe(struct unvme_cq *ucq)
 
 		cmd = unvmed_get_cmd_on_reaper(u, cqe);
 		if (!cmd) {
-			unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d, status=0x%X) u.state=%s",
-					unvmed_bdf(u), le16_to_cpu(cqe->sqid),
-					cqe->cid, (cqe->sfp >> 1),
-					unvmed_state_str(u->state));
+			if (errno != EAGAIN)
+				unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d, status=0x%X) u.state=%s",
+						unvmed_bdf(u), le16_to_cpu(cqe->sqid),
+						cqe->cid, (cqe->sfp >> 1),
+						unvmed_state_str(u->state));
 			nvme_cq_update_head(ucq->q);
 			continue;
 		}
@@ -3884,6 +3927,39 @@ uint16_t unvmed_cmd_post(struct unvme_cmd *cmd, union nvme_cmd *sqe,
 	return idx;
 }
 
+int unvmed_cmd_conflict_inject(struct unvme_sq *usq, uint16_t cid,
+				union nvme_cmd *sqe)
+{
+	struct unvme_conflict *w = &usq->conflicts[cid];
+	struct unvme *u = usq->ucq->u;
+
+	/*
+	 * No check that @cid is currently in flight: watching + park +
+	 * divert (see unvmed_conflict_divert()) + the timeout GC in
+	 * unvmed_cq_reap_raw() already make this safe regardless -- if a
+	 * tracked command isn't using @cid yet, whichever one grabs it next
+	 * walks straight into the trap.
+	 */
+	pthread_spin_lock(&usq->conflict_lock);
+	if (w->watching) {
+		pthread_spin_unlock(&usq->conflict_lock);
+		errno = EBUSY;
+		return -1;
+	}
+	w->watching = true;
+	w->has_cqe = false;
+	clock_gettime(CLOCK_MONOTONIC, &w->deadline);
+	w->deadline.tv_sec += u->timeout ? u->timeout : 5;
+	pthread_spin_unlock(&usq->conflict_lock);
+
+	sqe->cid = cid;
+	nvme_sq_post(usq->q, sqe);
+	unvmed_log_cmd_post(unvmed_bdf(u), usq->q->id, sqe);
+	nvme_sq_update_tail(usq->q);
+
+	return 0;
+}
+
 static struct unvme_cmd *unvmed_get_cmd_on_reaper(struct unvme *u,
 						  struct nvme_cqe *cqe)
 {
@@ -3897,13 +3973,17 @@ static struct unvme_cmd *unvmed_get_cmd_on_reaper(struct unvme *u,
 	 * stopped(quiesced).
 	 */
 	usq = unvmed_sq_find(u, le16_to_cpu(cqe->sqid));
-	if (!usq)
+	if (!usq) {
+		errno = ENODEV;
 		return NULL;
+	}
 
 	cmd = &usq->cmds[cqe->cid];
 
-	if (LOAD(cmd->state) != UNVME_CMD_S_SUBMITTED)
+	if (LOAD(cmd->state) != UNVME_CMD_S_SUBMITTED) {
+		errno = unvmed_conflict_divert(usq, cqe) ? EAGAIN : ENOENT;
 		return NULL;
+	}
 
 	return cmd;
 }
@@ -3912,6 +3992,7 @@ struct unvme_cmd *unvmed_get_cmd_from_cqe(struct unvme *u,
 					  struct nvme_cqe *cqe)
 {
 	struct unvme_sq *usq;
+	struct unvme_cmd *cmd;
 
 	/*
 	 * We don't have get/put scheme here since @usq instance can only be
@@ -3920,10 +4001,16 @@ struct unvme_cmd *unvmed_get_cmd_from_cqe(struct unvme *u,
 	 * stopped(quiesced).
 	 */
 	usq = unvmed_sq_find(u, le16_to_cpu(cqe->sqid));
-	if (!usq)
+	if (!usq) {
+		errno = ENODEV;
 		return NULL;
+	}
 
-	return unvmed_get_cmd(usq, cqe->cid);
+	cmd = unvmed_get_cmd(usq, cqe->cid);
+	if (!cmd)
+		errno = unvmed_conflict_divert(usq, cqe) ? EAGAIN : ENOENT;
+
+	return cmd;
 }
 
 static struct nvme_cqe *unvmed_get_completion(struct unvme *u,
@@ -3958,8 +4045,9 @@ static struct nvme_cqe *__unvmed_get_completion(struct unvme *u,
 			__unvmed_cmd_cmpl(cmd, cqe);
 			return cqe;
 		} else {
-			unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d)",
-					unvmed_bdf(u), le16_to_cpu(cqe->sqid), cqe->cid);
+			if (!unvmed_conflict_divert(usq, cqe))
+				unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d)",
+						unvmed_bdf(u), le16_to_cpu(cqe->sqid), cqe->cid);
 			return NULL;
 		}
 	}
@@ -3970,6 +4058,9 @@ static struct nvme_cqe *__unvmed_get_completion(struct unvme *u,
 		cmd = unvmed_get_cmd(usq, cqe->cid);
 		if (cmd)
 			unvmed_cmd_cmpl(cmd, cqe);
+		else if (!unvmed_conflict_divert(usq, cqe))
+			unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d)",
+					unvmed_bdf(u), le16_to_cpu(cqe->sqid), cqe->cid);
 
 		nvme_cq_update_head(ucq->q);
 		cqe = NULL;
@@ -4004,8 +4095,9 @@ int __unvmed_cq_run_n(struct unvme *u, struct unvme_sq *usq, struct unvme_cq *uc
 			if (cmd)
 				__unvmed_cmd_cmpl(cmd, cqe);
 			else {
-				unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d)",
-						unvmed_bdf(u), le16_to_cpu(cqe->sqid), cqe->cid);
+				if (!unvmed_conflict_divert(usq, cqe))
+					unvmed_log_err("%s: invalid cqe (sqid=%d, cid=%d)",
+							unvmed_bdf(u), le16_to_cpu(cqe->sqid), cqe->cid);
 				continue;
 			}
 		} else {
@@ -4055,6 +4147,44 @@ int unvmed_cq_run_n(struct unvme *u, struct unvme_sq *usq, struct unvme_cq *ucq,
 		return -1;
 
 	return ret + n;
+}
+
+int unvmed_cq_reap_raw(struct unvme_sq *usq, struct nvme_cqe *cqes, int max)
+{
+	struct timespec now;
+	int n = 0;
+
+	pthread_spin_lock(&usq->conflict_lock);
+	for (int cid = 0; cid < usq->qsize - 1 && n < max; cid++) {
+		if (usq->conflicts[cid].has_cqe) {
+			cqes[n++] = usq->conflicts[cid].cqe;
+			usq->conflicts[cid].has_cqe = false;
+		}
+	}
+	pthread_spin_unlock(&usq->conflict_lock);
+
+	/*
+	 * ponytail: O(qsize) scan for expired watches on every call, fine at
+	 * NVMe queue depths (hundreds); switch to a deadline-ordered list if
+	 * this ever shows up in a profile.
+	 */
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	for (int cid = 0; cid < usq->qsize - 1; cid++) {
+		bool expired;
+
+		pthread_spin_lock(&usq->conflict_lock);
+		expired = usq->conflicts[cid].watching &&
+			unvmed_timer_after(&now, &usq->conflicts[cid].deadline);
+		pthread_spin_unlock(&usq->conflict_lock);
+
+		if (expired) {
+			unvmed_log_err("%s: conflict watch on cid=%d expired, no extra cqe observed",
+					unvmed_bdf(usq->ucq->u), cid);
+			unvmed_conflict_watch_end(usq, cid);
+		}
+	}
+
+	return n;
 }
 
 static int unvmed_sq_nr_pending_sqes(struct unvme_sq *usq)

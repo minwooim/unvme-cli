@@ -258,6 +258,23 @@ struct name {			\
 #define CMD_COUNT_RANGE	255
 
 /*
+ * struct unvme_conflict - Per-cid cid-conflict test watch state
+ * @watching: a raw duplicate SQE was injected for this cid and its extra
+ *	      completion hasn't been observed (or timed out) yet
+ * @has_cqe: the extra completion has been captured and is waiting for
+ *	     unvmed_cq_reap_raw() to pick it up
+ * @deadline: watch expires at this CLOCK_MONOTONIC time if no extra
+ *	      completion ever shows up (device silently dropped the duplicate)
+ * @cqe: the captured extra completion, valid when @has_cqe
+ */
+struct unvme_conflict {
+	bool watching;
+	bool has_cqe;
+	struct timespec deadline;
+	struct nvme_cqe cqe;
+};
+
+/*
  * struct unvme_sq - Submission queue instance
  * @id: submission queue identifier
  * @qsize: submission queue size
@@ -269,6 +286,9 @@ struct name {			\
  * @lock: spinlock to protect the current unvme SQ instance
  * @enabled: ``true`` if the queue is enabled
  * @refcnt: reference count
+ * @conflicts: per-cid cid-conflict watch state array, sized like @cids
+ *	       (see unvmed_cmd_conflict_inject() / unvmed_cq_reap_raw())
+ * @conflict_lock: spinlock protecting @conflicts
  */
 #define unvme_declare_sq(name)	\
 struct name {			\
@@ -289,6 +309,9 @@ struct name {			\
 	pthread_spinlock_t lock;\
 	bool enabled;		\
 	int refcnt;		\
+				\
+	struct unvme_conflict *conflicts;	\
+	pthread_spinlock_t conflict_lock;	\
 }
 
 /*
@@ -1850,6 +1873,32 @@ uint16_t unvmed_cmd_post(struct unvme_cmd *cmd, union nvme_cmd *sqe,
 			 unsigned long flags);
 
 /**
+ * unvmed_cmd_conflict_inject - Post a raw duplicate SQE reusing @cid
+ * @usq: submission queue
+ * @cid: target cid, tracked or currently idle
+ * @sqe: raw SQE to post; @sqe->cid is overwritten with @cid
+ *
+ * For cid-conflict / robustness testing. Does not require @cid to be
+ * currently in flight: if a tracked command already owns it (e.g. issued by
+ * a concurrently running fio job), the two now genuinely race on the wire;
+ * if @cid is idle, whichever tracked command claims it next races with this
+ * one instead. Either way, the tracked side is unaffected -- whichever cqe
+ * the controller answers first completes it normally, and libunvmed holds
+ * @cid back from unvmed_alloc_cmd*() until the (at most one) extra
+ * completion this causes is observed via unvmed_cq_reap_raw(), or until the
+ * controller timeout elapses with none showing up. Both are handled
+ * automatically, no separate "clear" call needed.
+ *
+ * This API is not thread-safe.  Caller should acquire a lock by calling
+ * unvmed_sq_enter() for the corresponding submission queue.
+ *
+ * Return: ``0`` on success, otherwise ``-1`` with ``errno`` set to
+ *	   ``EBUSY`` if @cid already has a conflict test outstanding.
+ */
+int unvmed_cmd_conflict_inject(struct unvme_sq *usq, uint16_t cid,
+				union nvme_cmd *sqe);
+
+/**
  * unvmed_get_cmd - Get &struct unvme_cmd instance
  * @usq: submission queue (&struct unvme_sq)
  * @cid: command identifier
@@ -1937,6 +1986,25 @@ int unvmed_cq_run(struct unvme *u, struct unvme_sq *usq, struct unvme_cq *ucq, s
  */
 int unvmed_cq_run_n(struct unvme *u, struct unvme_sq *usq, struct unvme_cq *ucq,
 		    struct unvme_vcq *vcq, struct nvme_cqe *cqes, int min, int max);
+
+/**
+ * unvmed_cq_reap_raw - Drain extra completions caused by
+ *			 unvmed_cmd_conflict_inject()
+ * @usq: submission queue
+ * @cqes: output completion queue entry list array
+ * @max: capacity of @cqes
+ *
+ * Pops up to @max extra CQEs captured for cids injected via
+ * unvmed_cmd_conflict_inject(). Also opportunistically clears any watch
+ * whose deadline has passed with no extra completion observed (device
+ * silently dropped the duplicate), freeing its cid back for tracked use.
+ * Call this periodically (it's the only cleanup conflict-inject needs).
+ *
+ * This API is thread-safe.
+ *
+ * Return: number of CQEs popped (``0`` if none pending).
+ */
+int unvmed_cq_reap_raw(struct unvme_sq *usq, struct nvme_cqe *cqes, int max);
 
 /**
  * unvmed_sq_update_tail - Update tail pointer of the given submission queue.

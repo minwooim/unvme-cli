@@ -314,11 +314,32 @@ static void __unvmed_cmd_free(struct unvme_cmd *cmd)
 	struct unvme_sq *usq = cmd->usq;
 	struct nvme_rq *rq = cmd->rq;
 	uint16_t cid = cmd->cid;
+	bool watched;
 
 	memset(cmd, 0, sizeof(*cmd));
 	atomic_dec(&usq->nr_cmds);
-
 	nvme_rq_release_atomic(rq);
+
+	/*
+	 * Keep @cid out of the pool while a conflict-test duplicate might
+	 * still be outstanding for it -- otherwise a late extra cqe could
+	 * land on a freshly recycled, unrelated command. The read-and-free
+	 * has to be one atomic step so a concurrent
+	 * unvmed_cmd_conflict_inject() can't slip a watch in right after we
+	 * read @watched but before we free the cid. Released by
+	 * unvmed_conflict_watch_end() once that extra cqe (or the watch
+	 * deadline) is observed.
+	 */
+	pthread_spin_lock(&usq->conflict_lock);
+	watched = usq->conflicts[cid].watching;
+	if (!watched)
+		unvmed_cid_free(usq, cid);
+	pthread_spin_unlock(&usq->conflict_lock);
+}
+
+void unvmed_conflict_watch_end(struct unvme_sq *usq, uint16_t cid)
+{
+	usq->conflicts[cid].watching = false;
 	unvmed_cid_free(usq, cid);
 }
 
