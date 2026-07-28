@@ -314,6 +314,7 @@ int unvme_add(int argc, char *argv[], struct unvme_msg *msg)
 	struct unvme *u;
 	struct arg_rex *dev;
 	struct arg_int *nrioqs;
+	struct arg_int *nr_reaper_threads;
 	struct arg_str *vf_token;
 	struct arg_int *shmem_size;
 	struct arg_lit *help;
@@ -327,6 +328,10 @@ int unvme_add(int argc, char *argv[], struct unvme_msg *msg)
 		dev = arg_rex1(NULL, NULL, UNVME_BDF_PATTERN, "<device>", 0, "[M] Device bdf"),
 		nrioqs = arg_int0("q", "nr-ioqs", "<n>", "[O] Maximum number of "
 			"I/O queues to create (defaults: # of cpu)"),
+		nr_reaper_threads = arg_int0("r", "nr-reaper-threads", "<n>",
+			"[O] Number of threads reaping CQ interrupts, IRQ vectors "
+			"are distributed round-robin across them (defaults: one "
+			"thread per IRQ vector)"),
 		vf_token = arg_str0("v", "vf-token", "<n>", "[O] VF token(UUID) to override"),
 		shmem_size = arg_int0(NULL, "shmem-size", "<bytes>", "[O] Shared memory size to allocate in bytes"),
 		help = arg_lit0("h", "help", "Show help message"),
@@ -337,6 +342,7 @@ int unvme_add(int argc, char *argv[], struct unvme_msg *msg)
 
 	/* Set default argument values prior to parsing */
 	arg_intv(nrioqs) = get_nprocs();
+	arg_intv(nr_reaper_threads) = 0;	/* 0: let libunvmed pick the default (1:1 with IRQ vectors) */
 	arg_intv(shmem_size) = 0;
 	arg_strv(vf_token) = UNVME_DEFAULT_UUID;
 
@@ -350,6 +356,12 @@ int unvme_add(int argc, char *argv[], struct unvme_msg *msg)
 
 	if (arg_intv(nrioqs) < 1) {
 		unvme_pr_err("'--nr-ioqs=' should be greater than 0\n");
+		ret = EINVAL;
+		goto out;
+	}
+
+	if (arg_intv(nr_reaper_threads) < 0) {
+		unvme_pr_err("'--nr-reaper-threads=' should be greater than 0\n");
 		ret = EINVAL;
 		goto out;
 	}
@@ -372,7 +384,7 @@ int unvme_add(int argc, char *argv[], struct unvme_msg *msg)
 	else
 		unsetenv("VFTOKEN");
 
-	u = unvmed_init_ctrl(arg_strv(dev), arg_intv(nrioqs));
+	u = unvmed_init_ctrl(arg_strv(dev), arg_intv(nrioqs), arg_intv(nr_reaper_threads));
 	if (!u) {
 		unvme_pr_err("failed to initialize unvme\n");
 		ret = errno;

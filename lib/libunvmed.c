@@ -625,35 +625,6 @@ int unvmed_get_cqs(struct unvme *u, struct unvme_cq ***cqs)
 	return nr_cqs;
 }
 
-int unvmed_cq_wait_irq(struct unvme *u, int vector)
-{
-	struct epoll_event evs[1];
-	uint64_t irq;
-	int ret;
-
-	if (vector < 0 || vector >= u->nr_efds) {
-		errno = EINVAL;
-		return -1;
-	}
-
-	/*
-	 * epoll_wait might wake up due to signal received with errno EINTR.
-	 * To prevent abnormal exit out of epoll_wait, we should continue
-	 * if errno == EINTR.
-	 */
-	do {
-		ret = epoll_wait(u->reapers[vector].epoll_fd, evs, 1, -1);
-	} while (ret < 0 && errno == EINTR);
-
-	if (ret < 0) {
-		unvmed_log_err("%s: failed to epoll_wait() for vector=%d, errno=%d",
-				unvmed_bdf(u), vector, errno);
-		return -1;
-	}
-
-	return eventfd_read(u->efds[vector], &irq);
-}
-
 static struct unvme_sq *__unvmed_find_and_get_sq(struct unvme *u,
 						   uint32_t qid, bool get)
 {
@@ -796,13 +767,82 @@ ssize_t unvmed_get_max_xfer_size(struct unvme *u)
 	return (1ULL << u->id_ctrl->mdts) * unvmed_pagesize(u);
 }
 
+/*
+ * Lazily bring up the shared epoll instance + thread for reaper pool slot
+ * @idx on its first use (refcnt 0 -> 1).  Every interrupt vector assigned to
+ * this slot registers its eventfd into the same @pool->epoll_fd, so a single
+ * thread reaps CQs for all of them instead of one thread per vector.
+ */
+static int unvmed_init_reaper_pool(struct unvme *u, int idx)
+{
+	struct unvme_reaper_pool *pool = &u->reaper_pool[idx];
+	struct epoll_event e;
+
+	if (atomic_inc_fetch(&pool->refcnt) > 1)
+		return 0;
+
+	pool->u = u;
+	pool->idx = idx;
+
+	pool->epoll_fd = epoll_create1(0);
+	if (pool->epoll_fd < 0) {
+		unvmed_log_err("%s: failed to create a epoll_fd (reaper pool idx=%d, errno=%d \"%s\")",
+				unvmed_bdf(u), idx, errno, strerror(errno));
+		if (errno == EMFILE)  /* Too many open files */
+			unvmed_log_err("%s: check `ulimit -n` for open file limitation", unvmed_bdf(u));
+		return -1;
+	}
+
+	pool->stop_efd = eventfd(0, EFD_CLOEXEC);
+	if (pool->stop_efd < 0) {
+		unvmed_log_err("%s: failed to create a eventfd (reaper pool idx=%d, errno=%d \"%s\")",
+				unvmed_bdf(u), idx, errno, strerror(errno));
+		close(pool->epoll_fd);
+		return -1;
+	}
+
+	/* NULL data.ptr is the sentinel unvmed_reaper_run() reads as "stop". */
+	e = (struct epoll_event) {
+		.events = EPOLLIN,
+		.data.ptr = NULL,
+	};
+	epoll_ctl(pool->epoll_fd, EPOLL_CTL_ADD, pool->stop_efd, &e);
+
+	pthread_create(&pool->th, NULL, unvmed_reaper_run, (void *)pool);
+
+	unvmed_log_debug("%s: reaper pool idx=%d initialized (epoll_fd=%d)",
+			unvmed_bdf(u), idx, pool->epoll_fd);
+	return 0;
+}
+
+/* Tear down pool slot @pool once its last assigned vector is freed. */
+static void unvmed_free_reaper_pool(struct unvme_reaper_pool *pool)
+{
+	if (atomic_dec_fetch(&pool->refcnt) > 0)
+		return;
+
+	eventfd_write(pool->stop_efd, 1);
+	pthread_join(pool->th, NULL);
+
+	close(pool->stop_efd);
+	close(pool->epoll_fd);
+	memset(pool, 0, sizeof(*pool));
+}
+
 static int unvmed_init_irq_reaper(struct unvme *u, int vector)
 {
 	struct unvme_cq_reaper *r = &u->reapers[vector];
+	struct unvme_reaper_pool *pool;
 	struct epoll_event e;
 
 	r->u = u;
 	r->vector = vector;
+	/*
+	 * Round-robin assignment in the order vectors are first initialized:
+	 * the 1st vector goes to pool thread #0, the 2nd to #1, ... wrapping
+	 * back to #0 after nr_reaper_threads.
+	 */
+	r->pool_idx = (atomic_inc_fetch(&u->reaper_seq) - 1) % u->nr_reaper_threads;
 	r->efd = eventfd(0, EFD_CLOEXEC | EFD_SEMAPHORE);
 
 	list_head_init(&r->cq_list);
@@ -815,36 +855,34 @@ static int unvmed_init_irq_reaper(struct unvme *u, int vector)
 		return -1;
 	}
 
-	r->epoll_fd = epoll_create1(0);
-	if (r->epoll_fd < 0) {
-		unvmed_log_err("%s: failed to create a epoll_fd (vector=%d, errno=%d \"%s\")",
-				unvmed_bdf(u), vector, errno, strerror(errno));
-		if (errno == EMFILE)  /* Too many open files */
-			unvmed_log_err("%s: check `ulimit -n` for open file limitation", unvmed_bdf(u));
-
+	if (unvmed_init_reaper_pool(u, r->pool_idx)) {
+		unvmed_log_err("%s: failed to initialize reaper pool (vector=%d, pool_idx=%d)",
+				unvmed_bdf(u), vector, r->pool_idx);
 		close(r->efd);
 		pthread_mutex_destroy(&r->cq_list_lock);
 		return -1;
 	}
+	pool = &u->reaper_pool[r->pool_idx];
 
 	e = (struct epoll_event) {
 		.events = EPOLLIN,
-		.data.fd = r->efd,
+		.data.ptr = r,
 	};
-	epoll_ctl(r->epoll_fd, EPOLL_CTL_ADD, r->efd, &e);
+	epoll_ctl(pool->epoll_fd, EPOLL_CTL_ADD, r->efd, &e);
 
 	u->efds[r->vector] = r->efd;
 
-	unvmed_log_debug("%s: vector=%d initialized (efd=%d, epoll_fd=%d)",
-			unvmed_bdf(u), vector, r->efd, r->epoll_fd);
+	unvmed_log_debug("%s: vector=%d initialized (efd=%d, pool_idx=%d)",
+			unvmed_bdf(u), vector, r->efd, r->pool_idx);
 	return 0;
 }
 
 static void unvmed_free_irq_reaper(struct unvme_cq_reaper *r)
 {
+	struct unvme_reaper_pool *pool = &r->u->reaper_pool[r->pool_idx];
 	struct epoll_event e = {
 		.events = EPOLLIN,
-		.data.fd = r->efd,
+		.data.ptr = r,
 	};
 	struct unvme_reaper_cq_entry *entry, *next;
 
@@ -858,11 +896,18 @@ static void unvmed_free_irq_reaper(struct unvme_cq_reaper *r)
 	pthread_mutex_unlock(&r->cq_list_lock);
 	pthread_mutex_destroy(&r->cq_list_lock);
 
-	epoll_ctl(r->epoll_fd, EPOLL_CTL_DEL, r->efd, &e);
+	/*
+	 * ponytail: assumes the caller has already quiesced/discarded @ucq
+	 * (as it must before freeing an IRQ) so the pool thread isn't
+	 * concurrently inside eventfd_read(r->efd) when we close it below.
+	 * Same assumption the old per-vector code relied on.
+	 */
+	epoll_ctl(pool->epoll_fd, EPOLL_CTL_DEL, r->efd, &e);
 
 	r->u->efds[r->vector] = -1;
 	close(r->efd);
-	close(r->epoll_fd);
+
+	unvmed_free_reaper_pool(pool);
 	memset(r, 0, sizeof(*r));
 }
 
@@ -939,13 +984,6 @@ static int unvmed_free_irq(struct unvme *u, int vector)
 	if (atomic_dec_fetch(&r->refcnt) > 0)
 		return 0;
 
-	/*
-	 * Wake up the blocking threads waiting for the interrupt
-	 * events from the device.
-	 */
-	eventfd_write(r->efd, 1);
-	pthread_join(r->th, NULL);
-
 	ret = vfio_disable_irq(&u->ctrl.pci.dev, vector, 1);
 	if (ret) {
 		unvmed_log_err("%s: failed to disable irq %d", unvmed_bdf(u), vector);
@@ -994,7 +1032,6 @@ static int unvmed_init_irq(struct unvme *u, int vector)
 		return -1;
 	}
 
-	pthread_create(&r->th, NULL, unvmed_reaper_run, (void *)r);
 	return 0;
 }
 
@@ -1060,8 +1097,20 @@ static int unvmed_alloc_irqs(struct unvme *u)
 
 	u->nr_efds = u->nr_irqs;
 	u->reapers = calloc(u->nr_efds, sizeof(struct unvme_cq_reaper));
-	unvmed_log_info("%s: %d IRQ vectors are allocated (supported=%d)",
-			unvmed_bdf(u), u->nr_irqs, u->irq_info.count);
+
+	/*
+	 * Default (caller did not request a specific N): one reaper thread
+	 * per interrupt vector, matching the legacy 1:1 behavior.
+	 */
+	if (u->nr_reaper_threads < 1)
+		u->nr_reaper_threads = u->nr_irqs;
+	u->reaper_pool = calloc(u->nr_reaper_threads, sizeof(struct unvme_reaper_pool));
+	if (!u->reaper_pool)
+		return -1;
+	u->reaper_seq = 0;
+
+	unvmed_log_info("%s: %d IRQ vectors are allocated (supported=%d), reaper_threads=%d",
+			unvmed_bdf(u), u->nr_irqs, u->irq_info.count, u->nr_reaper_threads);
 	return 0;
 }
 
@@ -1083,6 +1132,9 @@ static int unvmed_free_irqs(struct unvme *u)
 	free(u->efds);
 	u->efds = NULL;
 	u->nr_efds = 0;
+
+	free(u->reaper_pool);
+	u->reaper_pool = NULL;
 	return 0;
 }
 
@@ -1316,7 +1368,8 @@ static struct unvme *__unvmed_reinit_ctrl(struct unvme *u, const char *bdf,
  * Return: pointer to &struct unvme with a +1 refcount taken by this
  * call, or NULL on failure.
  */
-struct unvme *unvmed_init_ctrl(const char *bdf, uint32_t max_nr_ioqs)
+struct unvme *unvmed_init_ctrl(const char *bdf, uint32_t max_nr_ioqs,
+				int nr_reaper_threads)
 {
 	struct nvme_ctrl_opts opts = {0, };
 	struct unvme *u;
@@ -1331,6 +1384,7 @@ struct unvme *unvmed_init_ctrl(const char *bdf, uint32_t max_nr_ioqs)
 
 	u = zmalloc(sizeof(struct unvme));
 	u->state = UNVME_DISABLED;
+	u->nr_reaper_threads = nr_reaper_threads;
 	/*
 	 * Initialize the list node self-referentially so unvmed_free_ctrl()'s
 	 * list_del() is safe even on the error path that bails before the
@@ -3046,48 +3100,74 @@ static void __unvmed_reap_cqe(struct unvme_cq *ucq)
 	unvmed_cq_exit(ucq);
 }
 
+/* Max events drained from a shared reaper pool's epoll in one wait() call. */
+#define UNVME_REAPER_POOL_MAX_EVENTS	32
+
 static void *unvmed_reaper_run(void *opaque)
 {
-	struct unvme_cq_reaper *r = opaque;
-	struct unvme *u = r->u;
-	int vector = r->vector;
+	struct unvme_reaper_pool *pool = opaque;
+	struct unvme *u = pool->u;
+	struct epoll_event evs[UNVME_REAPER_POOL_MAX_EVENTS];
+	int nfds;
 
-	unvmed_log_info("%s: reaped CQ thread started (vector=%d, tid=%d)",
-			unvmed_bdf(u), vector, gettid());
+	unvmed_log_info("%s: reaper pool thread started (idx=%d, tid=%d)",
+			unvmed_bdf(u), pool->idx, gettid());
 
 	while (true) {
-		struct unvme_reaper_cq_entry *entry;
-
-		if (unvmed_cq_wait_irq(u, vector))
-			goto out;
-
-		if (!atomic_load_acquire(&r->refcnt))
-			goto out;
-
-		if (__unvmed_ctrl_get_state(u) == UNVME_TEARDOWN)
-			goto out;
-
 		/*
-		 * XXX: Reaper thread does not have to iterate all the @cqs
-		 * array to find out the corresponding CQ instances.  But, we
-		 * can't simply decide the target CQ instances in the beginning
-		 * stage since a CQ whose irq vector is the same of the current
-		 * reaper thread can always be created even after this reaper
-		 * gets started.
-		 *
-		 * @ucq should be grabbed(get) here in the thread context to
-		 * prevent use-after-free, but for now, other reset context
-		 * considers reaper thread properly, so will implement later.
+		 * epoll_wait might wake up due to signal received with errno
+		 * EINTR.  To prevent abnormal exit out of epoll_wait, we
+		 * should continue if errno == EINTR.
 		 */
-		pthread_mutex_lock(&r->cq_list_lock);
-		list_for_each(&r->cq_list, entry, list)
-			__unvmed_reap_cqe(entry->ucq);
-		pthread_mutex_unlock(&r->cq_list_lock);
+		do {
+			nfds = epoll_wait(pool->epoll_fd, evs, UNVME_REAPER_POOL_MAX_EVENTS, -1);
+		} while (nfds < 0 && errno == EINTR);
+
+		if (nfds < 0) {
+			unvmed_log_err("%s: failed to epoll_wait() for reaper pool idx=%d, errno=%d",
+					unvmed_bdf(u), pool->idx, errno);
+			goto out;
+		}
+
+		for (int i = 0; i < nfds; i++) {
+			struct unvme_cq_reaper *r = evs[i].data.ptr;
+			struct unvme_reaper_cq_entry *entry;
+			uint64_t irq;
+
+			/* NULL data.ptr is pool->stop_efd: teardown requested. */
+			if (!r)
+				goto out;
+
+			eventfd_read(r->efd, &irq);
+
+			if (!atomic_load_acquire(&r->refcnt))
+				continue;
+
+			if (__unvmed_ctrl_get_state(u) == UNVME_TEARDOWN)
+				continue;
+
+			/*
+			 * XXX: Reaper thread does not have to iterate all the @cqs
+			 * array to find out the corresponding CQ instances.  But, we
+			 * can't simply decide the target CQ instances in the beginning
+			 * stage since a CQ whose irq vector is the same of the current
+			 * reaper thread can always be created even after this reaper
+			 * gets started.
+			 *
+			 * @ucq should be grabbed(get) here in the thread context to
+			 * prevent use-after-free, but for now, other reset context
+			 * considers reaper thread properly, so will implement later.
+			 */
+			pthread_mutex_lock(&r->cq_list_lock);
+			list_for_each(&r->cq_list, entry, list)
+				__unvmed_reap_cqe(entry->ucq);
+			pthread_mutex_unlock(&r->cq_list_lock);
+		}
 	}
 
 out:
-	unvmed_log_info("%s: reaped CQ thread terminated (vector=%d, tid=%d)",
-			unvmed_bdf(u), vector, gettid());
+	unvmed_log_info("%s: reaper pool thread terminated (idx=%d, tid=%d)",
+			unvmed_bdf(u), pool->idx, gettid());
 
 	pthread_exit(NULL);
 }

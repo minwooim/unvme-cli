@@ -96,6 +96,16 @@ struct unvme {
 	int nr_efds;
 	struct unvme_cq_reaper *reapers;
 
+	/*
+	 * Number of reaper pool threads (N) app-requested via
+	 * unvmed_init_ctrl().  Interrupt vectors are distributed round-robin
+	 * across these N threads in the order they are first initialized
+	 * (unvmed_init_irq()), instead of spawning one thread per vector.
+	 */
+	int nr_reaper_threads;
+	int reaper_seq;
+	struct unvme_reaper_pool *reaper_pool;
+
 	struct list_head ctx_list;
 
 	/*
@@ -216,12 +226,25 @@ struct unvme_cq_reaper {
 	int refcnt;
 
 	int vector;
-	int epoll_fd;
 	int efd;
-	pthread_t th;
+	int pool_idx;	/* index into u->reaper_pool[] this vector is assigned to */
 
 	struct list_head cq_list;
 	pthread_mutex_t cq_list_lock;
+};
+
+/*
+ * A single reaper pool slot: one epoll instance + one thread shared by every
+ * interrupt vector assigned to it (see struct unvme_cq_reaper.pool_idx).
+ */
+struct unvme_reaper_pool {
+	struct unvme *u;
+	int idx;
+	int refcnt;	/* number of vectors currently assigned to this pool */
+
+	int epoll_fd;
+	int stop_efd;	/* woken up to unblock epoll_wait() on teardown */
+	pthread_t th;
 };
 
 struct unvme_reaper_cq_entry {

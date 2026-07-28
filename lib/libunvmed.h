@@ -784,6 +784,10 @@ int unvmed_parse_bdf(const char *input, char *bdf);
  * unvmed_init_ctrl - Initialize PCI NVMe controller device
  * @bdf: bus-device-function address of PCI NVMe controller
  * @max_nr_ioqs: maximum number of I/O queue identifier (QID) to be supported
+ * @nr_reaper_threads: number of threads (N) used to reap CQ interrupts.
+ *	Interrupt vectors are distributed round-robin across these N threads
+ *	in the order they are first used.  Values less than 1 default to one
+ *	thread per interrupt vector (legacy 1:1 behavior).
  *
  * Initialize the given @bdf PCI device as a NVMe controller instance (&struct
  * unvme).  @max_nr_ioqs represents a limitation of the maximum QID to be
@@ -791,7 +795,8 @@ int unvmed_parse_bdf(const char *input, char *bdf);
  *
  * Return: &struct unvme, otherwise ``NULL`` on error with ``errno`` set.
  */
-struct unvme *unvmed_init_ctrl(const char *bdf, uint32_t max_nr_ioqs);
+struct unvme *unvmed_init_ctrl(const char *bdf, uint32_t max_nr_ioqs,
+				int nr_reaper_threads);
 
 /**
  * unvmed_free_vf_ctrl - Partially tear down a VF controller for later reuse
