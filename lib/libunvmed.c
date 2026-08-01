@@ -386,7 +386,9 @@ int unvmed_put(struct unvme *u)
 
 bool unvmed_ctrl_enabled(struct unvme *u)
 {
-	return __unvmed_ctrl_get_state(u) == UNVME_ENABLED;
+	enum unvme_state state = __unvmed_ctrl_get_state(u);
+
+	return state == UNVME_ENABLED || state == UNVME_VF_ENABLED;
 }
 
 /**
@@ -5233,7 +5235,7 @@ int unvmed_vf_check_reset_allowed(struct unvme *u)
 	}
 
 	cur = __unvmed_ctrl_get_state(u);
-	if (cur == UNVME_ENABLED)
+	if (cur == UNVME_ENABLED || cur == UNVME_VF_ENABLED)
 		return 0;
 
 	/*
