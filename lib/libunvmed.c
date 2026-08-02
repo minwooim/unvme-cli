@@ -5162,8 +5162,8 @@ int unvmed_vf_check_reset_allowed(struct unvme *u)
 
 int unvmed_vf_start_invalidating(struct unvme *u)
 {
-	/* All states except VF_ENABLED / RESETTING are allowed as sources. */
-	uint32_t allowed = ~(UNVME_VF_ENABLED | UNVME_RESETTING) & ((1U << 11) - 1);
+	/* All states except RESETTING are allowed as sources. */
+	uint32_t allowed = ~UNVME_RESETTING & ((1U << 11) - 1);
 	enum unvme_state cur;
 
 	if (!u->ctrl.pci.bdf || !pci_is_vf(u->ctrl.pci.bdf)) {
