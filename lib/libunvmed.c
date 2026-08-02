@@ -54,10 +54,34 @@ static inline enum unvme_state __unvmed_ctrl_get_state(struct unvme *u)
 	return LOAD(u->state);
 }
 
+/*
+ * Transition matrix: for each target state, the mask of source states the
+ * transition is allowed from.  Indexed directly by the (power-of-two) enum
+ * value, so each row below is "states allowed to move -> this state", all
+ * in one place instead of scattered across a nested switch.
+ */
+static const unsigned int unvme_state_allowed_from[UNVME_VF_ENABLED + 1] = {
+	[UNVME_DISABLED]	= UNVME_RESETTING,
+	[UNVME_ENABLING]	= UNVME_DISABLED,
+	[UNVME_ENABLED]		= UNVME_ENABLING | UNVME_VF_ENABLED,
+	[UNVME_RESETTING]	= UNVME_ENABLED | UNVME_FATAL,
+	[UNVME_TEARDOWN]	= UNVME_DISABLED | UNVME_ENABLED | UNVME_RESETTING |
+				  UNVME_FATAL | UNVME_VF_INVALIDATED | UNVME_VF_RECOVERING,
+	[UNVME_FATAL]		= UNVME_ENABLING | UNVME_RESETTING | UNVME_VF_INVALIDATING |
+				  UNVME_ENABLED,
+	[UNVME_VF_INVALIDATING]	= UNVME_ENABLED | UNVME_DISABLED | UNVME_RESETTING |
+				  UNVME_ENABLING | UNVME_FATAL | UNVME_VF_ENABLED,
+	[UNVME_VF_INVALIDATED]	= UNVME_ENABLED | UNVME_FATAL | UNVME_DISABLED |
+				  UNVME_RESETTING | UNVME_VF_INVALIDATING | UNVME_VF_ENABLED,
+	[UNVME_VF_RECOVERING]	= UNVME_TEARDOWN,
+	[UNVME_VF_RECOVERED]	= UNVME_VF_RECOVERING,
+	[UNVME_VF_ENABLED]	= UNVME_DISABLED | UNVME_VF_RECOVERED,
+};
+
 static bool ____unvmed_ctrl_set_state(struct unvme *u, enum unvme_state state)
 {
 	enum unvme_state old;
-	bool change = false;
+	bool change;
 
 	old = __unvmed_ctrl_get_state(u);
 
@@ -66,130 +90,7 @@ static bool ____unvmed_ctrl_set_state(struct unvme *u, enum unvme_state state)
 		return false;
 	}
 
-	switch (state) {
-	case UNVME_DISABLED:
-		switch (old) {
-		case UNVME_RESETTING:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_ENABLING:
-		switch (old) {
-		case UNVME_DISABLED:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_ENABLED:
-		switch (old) {
-		case UNVME_ENABLING:
-		case UNVME_VF_ENABLED:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_RESETTING:
-		switch (old) {
-		case UNVME_ENABLED:
-		case UNVME_FATAL:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_TEARDOWN:
-		switch (old) {
-		case UNVME_DISABLED:
-		case UNVME_ENABLED:
-		case UNVME_RESETTING:
-		case UNVME_FATAL:
-		case UNVME_VF_INVALIDATED:
-		case UNVME_VF_RECOVERING:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_FATAL:
-		switch (old) {
-		case UNVME_ENABLING:
-		case UNVME_RESETTING:
-		case UNVME_VF_INVALIDATING:
-		case UNVME_ENABLED:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_VF_INVALIDATING:
-		switch (old) {
-		case UNVME_ENABLED:
-		case UNVME_DISABLED:
-		case UNVME_RESETTING:
-		case UNVME_ENABLING:
-		case UNVME_FATAL:
-		case UNVME_VF_ENABLED:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_VF_INVALIDATED:
-		switch (old) {
-		case UNVME_ENABLED:
-		case UNVME_FATAL:
-		case UNVME_DISABLED:
-		case UNVME_RESETTING:
-		case UNVME_VF_INVALIDATING:
-		case UNVME_VF_ENABLED:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_VF_RECOVERING:
-		switch (old) {
-		case UNVME_TEARDOWN:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_VF_RECOVERED:
-		switch (old) {
-		case UNVME_VF_RECOVERING:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	case UNVME_VF_ENABLED:
-		switch (old) {
-		case UNVME_DISABLED:
-		case UNVME_VF_RECOVERED:
-			change = true;
-			break;
-		default:
-			break;
-		}
-		break;
-	default:
-		break;
-	}
+	change = !!(old & unvme_state_allowed_from[state]);
 
 	if (change) {
 		STORE(u->state, state);
