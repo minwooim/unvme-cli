@@ -64,9 +64,10 @@ static const unsigned int unvme_state_allowed_from[UNVME_VF_ENABLED + 1] = {
 	[UNVME_DISABLED]	= UNVME_RESETTING,
 	[UNVME_ENABLING]	= UNVME_DISABLED,
 	[UNVME_ENABLED]		= UNVME_ENABLING | UNVME_VF_ENABLED,
-	[UNVME_RESETTING]	= UNVME_ENABLED | UNVME_FATAL,
+	[UNVME_RESETTING]	= UNVME_ENABLED | UNVME_FATAL | UNVME_VF_ENABLED,
 	[UNVME_TEARDOWN]	= UNVME_DISABLED | UNVME_ENABLED | UNVME_RESETTING |
-				  UNVME_FATAL | UNVME_VF_INVALIDATED | UNVME_VF_RECOVERING,
+				  UNVME_FATAL | UNVME_VF_INVALIDATED | UNVME_VF_RECOVERING |
+				  UNVME_VF_ENABLED,
 	[UNVME_FATAL]		= UNVME_ENABLING | UNVME_RESETTING | UNVME_VF_INVALIDATING |
 				  UNVME_ENABLED,
 	[UNVME_VF_INVALIDATING]	= UNVME_ENABLED | UNVME_DISABLED | UNVME_RESETTING |
@@ -2245,9 +2246,10 @@ void unvmed_free_ctrl(struct unvme *u)
 	 * "this call is the one performing hardware teardown".  Failure
 	 * means either we are already in TEARDOWN (e.g. unvmed_free_vf_ctrl()
 	 * already ran) or the current state is not a valid teardown source
-	 * (ENABLING / VF_INVALIDATING / VF_RECOVERED / VF_ENABLED) — in both
-	 * cases another path owns nvme_close(), so this call only releases
-	 * host-side page allocations and the dbuf bookkeeping.
+	 * (ENABLING / VF_INVALIDATING / VF_RECOVERED, all mid-flight states
+	 * some other in-progress path owns) — in both cases another path
+	 * owns nvme_close(), so this call only releases host-side page
+	 * allocations and the dbuf bookkeeping.
 	 */
 	if (__unvmed_ctrl_set_state(u, UNVME_TEARDOWN)) {
 		unvmed_free_irqs(u);

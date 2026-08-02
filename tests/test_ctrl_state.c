@@ -57,5 +57,19 @@ int main(void)
 	assert(unvmed_ctrl_set_state(&u, UNVME_VF_ENABLED));
 	assert(unvmed_ctrl_enabled(&u));
 
+	/* A VF that recovered once must be resettable/disable-able just like
+	 * a plain ENABLED controller: VF_ENABLED -> RESETTING must not be
+	 * rejected (this is what unvme_del()/unvmed_reset_ctrl() route
+	 * through). */
+	init(&u, UNVME_VF_ENABLED);
+	assert(unvmed_ctrl_set_state(&u, UNVME_RESETTING));
+
+	/* Likewise VF_ENABLED -> TEARDOWN must be a valid direct transition,
+	 * so unvmed_free_ctrl() actually closes the ctrl instead of assuming
+	 * some other in-flight path already did (there's a daemon-shutdown
+	 * path where nothing else did). */
+	init(&u, UNVME_VF_ENABLED);
+	assert(unvmed_ctrl_set_state(&u, UNVME_TEARDOWN));
+
 	return 0;
 }
