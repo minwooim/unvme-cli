@@ -8,7 +8,9 @@
 #include "libunvmed-private.h"
 #include "libunvmed-logs.h"
 
-#define UNVME_VCQ_MAX	4096
+#define UNVME_VCQ_MAX		4096
+#define UNVME_VCQ_QID_BITS	12	/* log2(UNVME_VCQ_MAX) */
+#define UNVME_VCQ_QID_MASK	(UNVME_VCQ_MAX - 1)
 
 /*
  * VCQ ID pool with lock-free free stack (Treiber stack), modeled after
@@ -23,6 +25,15 @@
  *
  * Slot 0 is reserved so that cmd->vcq == 0 means "no application vcq".
  * Valid IDs range from 1 to (UNVME_VCQ_MAX - 1).
+ *
+ * A qid slot gets reused as soon as its vcq is freed.  A @cmd whose owning vcq
+ * died stays pointing at that now-recycled qid, so a bare qid isn't enough to
+ * tell "my original vcq" apart from "some unrelated vcq that happened to reuse
+ * this slot".  @vcq->qid (and every value handed out through it, including
+ * cmd->vcq) is therefore a packed (generation << UNVME_VCQ_QID_BITS | qid)
+ * handle: __vcq_gen[qid] bumps on every unvmed_vcq_init() of that slot, and
+ * unvmed_vcq_get() rejects a handle whose generation doesn't match the slot's
+ * current occupant.
  */
 struct unvme_vcq_slot {
 	uint32_t qid;
@@ -32,6 +43,7 @@ struct unvme_vcq_slot {
 static struct unvme_vcq_slot __vcq_slots[UNVME_VCQ_MAX];
 static struct unvme_vcq_slot *__vcq_free_top;
 static struct unvme_vcq *__vcq_map[UNVME_VCQ_MAX];
+static uint32_t __vcq_gen[UNVME_VCQ_MAX];
 static __thread int __vcq_qid = -1;
 
 void unvmed_vcq_pool_init(void)
@@ -74,21 +86,42 @@ static void unvmed_vcq_release(uint32_t qid)
 
 struct unvme_vcq *unvmed_vcq_get(uint32_t qid)
 {
-	if (qid == 0 || qid >= UNVME_VCQ_MAX)
+	/*
+	 * The given @qid from caller is actually an handle contains @__qid and
+	 * @gen.
+	 */
+	uint32_t handle = qid;
+	uint32_t __qid = handle & UNVME_VCQ_QID_MASK;
+	struct unvme_vcq *vcq;
+
+	if (__qid == 0 || __qid >= UNVME_VCQ_MAX)
 		return NULL;
 
-	return atomic_load_acquire(&__vcq_map[qid]);
+	vcq = atomic_load_acquire(&__vcq_map[__qid]);
+
+	/*
+	 * @__qid may have been freed and handed out again to an unrelated vcq
+	 * since @handle was captured; a generation mismatch means @handle's
+	 * original vcq is gone even though the slot is occupied again.
+	 */
+	if (!vcq || vcq->qid != handle)
+		return NULL;
+
+	return vcq;
 }
 
 int unvmed_vcq_init(struct unvme_vcq *vcq, uint32_t qsize, uint32_t *qid)
 {
-	uint32_t id;
+	uint32_t __qid;
+	uint32_t handle;
 
-	id = unvmed_vcq_acquire();
-	if (!id)
+	__qid = unvmed_vcq_acquire();
+	if (!__qid)
 		return -1;
 
-	vcq->qid = id;
+	handle = (++__vcq_gen[__qid] << UNVME_VCQ_QID_BITS) | __qid;
+
+	vcq->qid = handle;
 	vcq->head = 0;
 	vcq->tail = 0;
 	vcq->qsize = qsize;
@@ -96,29 +129,29 @@ int unvmed_vcq_init(struct unvme_vcq *vcq, uint32_t qsize, uint32_t *qid)
 	vcq->vcqe = malloc(sizeof(struct unvme_vcqe) * qsize);
 
 	if (!vcq->vcqe) {
-		unvmed_vcq_release(id);
+		unvmed_vcq_release(__qid);
 		errno = ENOMEM;
 		return -1;
 	}
 
-	atomic_store_release(&__vcq_map[id], vcq);
-	*qid = id;
-	__vcq_qid = id;
+	atomic_store_release(&__vcq_map[__qid], vcq);
+	*qid = handle;
+	__vcq_qid = handle;
 
-	unvmed_log_info("vcq initialized (qid=%u, qsize=%u, qaddr=%p)",
-			vcq->qid, vcq->qsize, vcq->vcqe);
+	unvmed_log_info("vcq initialized (qid=%u, gen=%u, qsize=%u, qaddr=%p)",
+			__qid, __vcq_gen[__qid], vcq->qsize, vcq->vcqe);
 	return 0;
 }
 
 void unvmed_vcq_free(struct unvme_vcq *vcq)
 {
-	uint32_t qid = vcq->qid;
+	uint32_t qid = vcq->qid & UNVME_VCQ_QID_MASK;
 
 	atomic_store_release(&__vcq_map[qid], NULL);
 	unvmed_vcq_release(qid);
 
-	unvmed_log_info("vcq freed (qid=%u, qsize=%u, qaddr=%p)",
-			vcq->qid, vcq->qsize, vcq->vcqe);
+	unvmed_log_info("vcq freed (qid=%u, gen=%u, qsize=%u, qaddr=%p)",
+			qid, __vcq_gen[qid], vcq->qsize, vcq->vcqe);
 
 	free(vcq->vcqe);
 	memset(vcq, 0, sizeof(struct unvme_vcq));
