@@ -46,6 +46,35 @@ static struct unvme_vcq *__vcq_map[UNVME_VCQ_MAX];
 static uint32_t __vcq_gen[UNVME_VCQ_MAX];
 static __thread int __vcq_qid = -1;
 
+/*
+ * Caller threads are expected to unvmed_vcq_free() their vcq themselves on a
+ * clean shutdown path.  But that path can be skipped entirely if the owning
+ * thread dies some other way, leaving the vcq registered and looking perfectly
+ * "alive" forever -- which would make every dead-vcq check in this file a
+ * permanent false negative.
+ *
+ * A pthread TLS destructor is the backstop: it fires whenever the thread that
+ * called unvmed_vcq_init() exits, by any means short of being killed outright,
+ * regardless of whether the caller's own cleanup callback ever ran.
+ */
+static pthread_key_t __vcq_destructor_key;
+
+static void unvmed_vcq_destructor(void *arg)
+{
+	struct unvme_vcq *vcq = arg;
+
+	/* Already unvmed_vcq_free()'d via the normal shutdown path. */
+	if (vcq->qid)
+		unvmed_vcq_free(vcq);
+}
+
+static void unvmed_vcq_destructor_key_init(void)
+{
+	pthread_key_create(&__vcq_destructor_key, unvmed_vcq_destructor);
+}
+
+static pthread_once_t __vcq_destructor_once = PTHREAD_ONCE_INIT;
+
 void unvmed_vcq_pool_init(void)
 {
 	/* Link slots [1 .. UNVME_VCQ_MAX-1] into the free stack; skip 0 */
@@ -137,6 +166,13 @@ int unvmed_vcq_init(struct unvme_vcq *vcq, uint32_t qsize, uint32_t *qid)
 	atomic_store_release(&__vcq_map[__qid], vcq);
 	*qid = handle;
 	__vcq_qid = handle;
+
+	/*
+	 * Register teardown destructor for the current thread for this vcq to
+	 * successfully free up the instance in teardown.
+	 */
+	pthread_once(&__vcq_destructor_once, unvmed_vcq_destructor_key_init);
+	pthread_setspecific(__vcq_destructor_key, vcq);
 
 	unvmed_log_info("vcq initialized (qid=%u, gen=%u, qsize=%u, qaddr=%p)",
 			__qid, __vcq_gen[__qid], vcq->qsize, vcq->vcqe);
