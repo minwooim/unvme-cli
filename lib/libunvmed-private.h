@@ -127,6 +127,22 @@ struct unvme {
 	struct list_node list;
 };
 
+/*
+ * @u->nr_cmds only tracks commands whose completion is still expected to be
+ * popped off a vcq (or a WAKEUP_ON_CQE waiter).  A command freed as orphaned
+ * (its vcq is already dead, so nobody will ever pop it) must drop out of
+ * this count here explicitly, or "Number of inflight commands" stays wedged
+ * above 0 forever even though the command itself was freed.
+ */
+static inline void unvmed_dec_nr_cmds(struct unvme *u, int nr)
+{
+	int nr_cmds;
+
+	do {
+		nr_cmds = u->nr_cmds;
+	} while (!atomic_cmpxchg(&u->nr_cmds, nr_cmds, nr_cmds - nr));
+}
+
 struct unvme_dmabuf {
 	struct iommu_dmabuf buf;
 	struct list_node list;

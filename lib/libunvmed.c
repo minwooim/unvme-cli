@@ -2681,16 +2681,39 @@ static inline void unvmed_put_cqe(struct unvme *u, struct unvme_cmd *cmd)
 	unvmed_log_info("%s: canceled command (sqid=%u, cid=%u)", unvmed_bdf(u), cqe.sqid, cqe.cid);
 }
 
-static void __unvmed_put_cqe(struct unvme *u, struct unvme_cmd *cmd)
+/*
+ * Cancel @cmd by posting a cancelled cqe, if it is still waiting on one
+ * (SUBMITTED/ALLOCATED).  Returns 0 if it did so, non-zero if @cmd was in some
+ * other state and this function did nothing.
+ */
+static int __unvmed_put_cqe(struct unvme *u, struct unvme_cmd *cmd)
 {
 	switch (LOAD(cmd->state)) {
 	case UNVME_CMD_S_SUBMITTED:
 	case UNVME_CMD_S_ALLOCATED:
 		unvmed_put_cqe(u, cmd);
-		break;
+		return 0;
 	default:
-		break;
+		return -1;
 	}
+}
+
+/*
+ * @cmd already has a completion sitting unconsumed in @cmd->vcq. If that @vcq
+ * has since been torn down (e.g. its owning thread exited without draining),
+ * nobody will ever pop it, so free @cmd here instead of leaving @usq->nr_cmds
+ * stuck > 0 forever.
+ */
+static void unvmed_put_orphaned_cmd(struct unvme *u, struct unvme_cmd *cmd)
+{
+	if (!cmd->vcq || unvmed_cmd_get_vcq(cmd))
+		return;
+
+	unvmed_log_info("%s: orphaned cmd (sqid=%u, cid=%u) has no live @vcq, "
+			"freeing instead of waiting for it to be consumed",
+			unvmed_bdf(u), cmd->rq->sq->id, cmd->cid);
+	unvmed_dec_nr_cmds(u, 1);
+	unvmed_cmd_put(cmd);
 }
 
 static inline void unvmed_cancel_sq(struct unvme *u, struct unvme_sq *usq)
@@ -2766,10 +2789,13 @@ update:
 		 * between our refcnt check and unvmed_put_cqe(), which would
 		 * result in a NULL dereference on cmd->rq.
 		 */
-		__unvmed_put_cqe(u, cmd);
+		if (__unvmed_put_cqe(u, cmd))
+			unvmed_put_orphaned_cmd(u, cmd);
 	}
 
-	__unvmed_put_cqe(u, usq->conflict_cmds);
+	cmd = usq->conflict_cmds;
+	if (__unvmed_put_cqe(u, cmd))
+		unvmed_put_orphaned_cmd(u, cmd);
 
 	unvmed_cq_exit(ucq);
 }

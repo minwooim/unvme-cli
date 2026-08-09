@@ -159,8 +159,16 @@ int unvmed_vcq_push(struct unvme_cmd *cmd, struct nvme_cqe *cqe)
 
 	vcq = unvmed_cmd_get_vcq(cmd);
 	if (!vcq) {
-		unvmed_log_debug("failed to get @vcq for cmd (sqid=%d, cid=%d), "
-				"skip pushing vcq", cqe->sqid, cqe->cid);
+		/*
+		 * @cmd's owning @vcq is gone (e.g. its thread exited without
+		 * draining.  Nobody will ever pop this completion, so free
+		 * @cmd here instead of leaving @usq->nr_cmds stays > 0
+		 * forever.
+		 */
+		unvmed_log_err("failed to get @vcq for cmd (sqid=%d, cid=%d), "
+				"freeing orphaned cmd instead", cqe->sqid, cqe->cid);
+		unvmed_dec_nr_cmds(cmd->u, 1);
+		unvmed_cmd_put(cmd);
 		return -ENODEV;
 	}
 
